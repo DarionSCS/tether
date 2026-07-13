@@ -20,7 +20,21 @@ export interface MiddlewareContext<Data = unknown, Message extends BaseMessage =
   getRawData: () => SerializedPacket;
 }
 
-type RequestDropCallback = (message: BaseMessage, reason?: string) => void;
+export interface ServerReceivePreflightContext<Message extends BaseMessage = BaseMessage> {
+  readonly message: Message;
+  getRawData: () => SerializedPacket;
+}
+
+export type ServerReceivePreflightMiddleware<Message extends BaseMessage = BaseMessage> = (
+  player: Player | Player[],
+  ctx: ServerReceivePreflightContext<Message>
+) => DropRequestSymbol | void;
+
+type RequestDropCallback = (
+  message: BaseMessage | undefined,
+  reason?: string,
+  source?: Player | Player[]
+) => void;
 
 // TODO: middlewares upon received message
 export class MiddlewareProvider<MessageData> {
@@ -29,12 +43,14 @@ export class MiddlewareProvider<MessageData> {
   private readonly clientSendMiddlewares: Record<BaseMessage, Middleware[]> = {};
   private readonly serverSendMiddlewares: Record<BaseMessage, Middleware[]> = {};
   private readonly serverReceiveMiddlewares: Record<BaseMessage, Middleware[]> = {};
+  private readonly serverReceivePreflightMiddlewares: Record<BaseMessage, ServerReceivePreflightMiddleware[]> = {};
   private readonly clientReceiveMiddlewares: Record<BaseMessage, Middleware[]> = {};
   private readonly requestDroppedCallbacks = new Set<RequestDropCallback>;
 
   /**
    * Registers a callback to be called whenever a message is dropped.
-   * The callback will receive the message that was dropped and an optional reason string.
+   * The callback receives the dropped message (or undefined for a malformed envelope),
+   * an optional reason, and the optional source player for server-receive drops.
    *
    * @returns A function that can be called to unregister the callback.
    */
@@ -44,9 +60,13 @@ export class MiddlewareProvider<MessageData> {
   }
 
   /** @hidden */
-  public notifyRequestDropped(message: BaseMessage, reason?: string): void {
+  public notifyRequestDropped(
+    message: BaseMessage | undefined,
+    reason?: string,
+    source?: Player | Player[]
+  ): void {
     for (const callback of this.requestDroppedCallbacks)
-      callback(message, reason);
+      callback(message, reason, source);
   }
 
   /** @hidden */
@@ -77,6 +97,13 @@ export class MiddlewareProvider<MessageData> {
   /** @hidden */
   public getServerReceive<Kind extends keyof MessageData>(message: Kind & BaseMessage): ClientMiddleware<MessageData[Kind]>[] {
     return (this.serverReceiveMiddlewares[message] ??= []) as never;
+  }
+
+  /** @hidden */
+  public getServerReceivePreflight<Kind extends keyof MessageData>(
+    message: Kind & BaseMessage
+  ): ServerReceivePreflightMiddleware<Kind & BaseMessage>[] {
+    return (this.serverReceivePreflightMiddlewares[message] ??= []) as never;
   }
 
   public useClient<Kind extends keyof MessageData>(
@@ -148,6 +175,22 @@ export class MiddlewareProvider<MessageData> {
     else
       for (const middleware of middlewares)
         this.useServerReceive(message, middleware, order);
+
+    return this;
+  }
+
+  public useServerReceivePreflight<Kind extends keyof MessageData>(
+    message: Kind & BaseMessage,
+    middlewares: ServerReceivePreflightMiddleware<Kind & BaseMessage>
+      | readonly ServerReceivePreflightMiddleware<Kind & BaseMessage>[],
+    order?: number
+  ): this {
+    const messageMiddleware = this.getServerReceivePreflight(message);
+    if (typeIs(middlewares, "function"))
+      messageMiddleware.insert(order ?? math.max(messageMiddleware.size() - 1, 0), middlewares);
+    else
+      for (const middleware of middlewares)
+        this.useServerReceivePreflight(message, middleware, order);
 
     return this;
   }
@@ -271,5 +314,21 @@ export class MiddlewareProvider<MessageData> {
     else
       for (const middleware of middlewares)
         this.deleteServer(message, middleware);
+  }
+
+  public deleteServerReceivePreflight<Kind extends keyof MessageData>(
+    message: Kind & BaseMessage,
+    middlewares: ServerReceivePreflightMiddleware<Kind & BaseMessage>
+      | readonly ServerReceivePreflightMiddleware<Kind & BaseMessage>[]
+  ): void {
+    const registered = this.getServerReceivePreflight(message);
+    if (typeIs(middlewares, "function")) {
+      const index = registered.indexOf(middlewares);
+      if (index !== -1)
+        registered.remove(index);
+    } else {
+      for (const middleware of middlewares)
+        this.deleteServerReceivePreflight(message, middleware);
+    }
   }
 }

@@ -191,6 +191,9 @@ export class MessageEmitter<MessageData> extends Destroyable {
         return warn(Warning.MessageBufferTooLong); // TODO: disable in production (so an exploiter wont know why the message was dropped)
 
       const message = readMessage(packet) as never;
+      if (isServer && this.runServerReceivePreflightMiddlewares(message, player!, packet))
+        continue;
+
       this.executeEventCallbacks(isServer, message, packet, player);
       this.executeFunctions(isServer, message, packet);
     }
@@ -204,29 +207,51 @@ export class MessageEmitter<MessageData> extends Destroyable {
     return this.serdes.getSchema(message, meta);
   }
 
+  private runServerReceivePreflightMiddlewares<Kind extends keyof MessageData>(
+    message: Kind & BaseMessage,
+    player: Player,
+    serializedPacket: SerializedPacket
+  ): boolean {
+    const ctx = {
+      message,
+      getRawData: () => serializedPacket
+    };
+
+    for (const middleware of this.middleware.getServerReceivePreflight(message)) {
+      const result = middleware(player, ctx);
+      if (result === DropRequest) {
+        this.middleware.notifyRequestDropped(message, "Server receive preflight middleware", player);
+        return true;
+      }
+    }
+
+    return false;
+  }
+
   private runServerReceiveMiddlewares<Kind extends keyof MessageData>(
     message: Kind & BaseMessage,
     player: Player | Player[],
-    data?: MessageData[Kind]
+    data: MessageData[Kind] | undefined,
+    serializedPacket: SerializedPacket
   ): [boolean, MessageData[Kind]] {
     const ctx: MiddlewareContext<MessageData[Kind], Kind & BaseMessage> = {
       message,
       data: data!,
-      getRawData: () => this.serdes.serializePacket(message, data)
+      getRawData: () => serializedPacket
     };
 
     for (const middleware of this.middleware.getServerReceive(message)) {
       const result = middleware(player, ctx);
-      if (!this.validateData(message, ctx.data, "Invalid data after server receive middleware"))
+      if (!this.validateData(message, ctx.data, "Invalid data after server receive middleware", player))
         return [true, ctx.data];
 
       if (result === DropRequest) { // TODO: fix this really stupid behavior since its not actually dropping the request
-        this.middleware.notifyRequestDropped(message, "Server receive middleware");
+        this.middleware.notifyRequestDropped(message, "Server receive middleware", player);
         return [true, ctx.data];
       }
     }
 
-    if (!this.validateData(message, ctx.data))
+    if (!this.validateData(message, ctx.data, undefined, player))
       return [true, ctx.data];
 
     return [false, ctx.data];
@@ -234,12 +259,13 @@ export class MessageEmitter<MessageData> extends Destroyable {
 
   private runClientReceiveMiddlewares<Kind extends keyof MessageData>(
     message: Kind & BaseMessage,
-    data?: MessageData[Kind]
+    data: MessageData[Kind] | undefined,
+    serializedPacket: SerializedPacket
   ): [boolean, MessageData[Kind]] {
     const ctx: MiddlewareContext<MessageData[Kind], Kind & BaseMessage> = {
       message,
       data: data!,
-      getRawData: () => this.serdes.serializePacket(message, data)
+      getRawData: () => serializedPacket
     };
 
     for (const middleware of this.middleware.getClientReceive(message)) {
@@ -259,12 +285,17 @@ export class MessageEmitter<MessageData> extends Destroyable {
     return [false, ctx.data];
   }
 
-  private validateData(message: keyof MessageData & BaseMessage, data: unknown, requestDropReason = "Invalid data"): boolean {
+  private validateData(
+    message: keyof MessageData & BaseMessage,
+    data: unknown,
+    requestDropReason = "Invalid data",
+    source?: Player | Player[]
+  ): boolean {
     const guard = this.guards.get(message)!;
     const guardPassed = guard(data);
     if (!guardPassed) {
       warn(guardFailed(message, data));
-      this.middleware.notifyRequestDropped(message, requestDropReason);
+      this.middleware.notifyRequestDropped(message, requestDropReason, source);
     }
 
     return guardPassed
@@ -277,7 +308,7 @@ export class MessageEmitter<MessageData> extends Destroyable {
 
     const data = this.serdes.deserializePacket(message, serializedPacket);
     for (const callback of functions)
-      this.executeClientCallback(callback, message, data); // not strictly client the type just fits
+      this.executeClientCallback(callback, message, data, serializedPacket); // not strictly client the type just fits
   }
 
   private executeEventCallbacks(isServer: boolean, message: keyof MessageData & BaseMessage, serializedPacket: SerializedPacket, player?: Player): void {
@@ -289,9 +320,9 @@ export class MessageEmitter<MessageData> extends Destroyable {
     for (const callback of callbacks) {
       if (isServer) {
         assert(player !== undefined);
-        this.executeServerCallback(callback, player, message, data);
+        this.executeServerCallback(callback, player, message, data, serializedPacket);
       } else {
-        this.executeClientCallback(callback as ClientMessageCallback, message, data);
+        this.executeClientCallback(callback as ClientMessageCallback, message, data, serializedPacket);
       }
     }
   }
@@ -300,9 +331,10 @@ export class MessageEmitter<MessageData> extends Destroyable {
     callback: ServerMessageCallback,
     player: Player,
     message: Kind & BaseMessage,
-    data?: MessageData[Kind]
+    data: MessageData[Kind] | undefined,
+    serializedPacket: SerializedPacket
   ): void {
-    const [dropRequest, newData] = this.runServerReceiveMiddlewares(message, player, data);
+    const [dropRequest, newData] = this.runServerReceiveMiddlewares(message, player, data, serializedPacket);
     if (dropRequest) return;
 
     callback(player, newData);
@@ -311,9 +343,10 @@ export class MessageEmitter<MessageData> extends Destroyable {
   private executeClientCallback<Kind extends keyof MessageData>(
     callback: ClientMessageCallback,
     message: Kind & BaseMessage,
-    data?: MessageData[Kind]
+    data: MessageData[Kind] | undefined,
+    serializedPacket: SerializedPacket
   ): void {
-    const [dropRequest, newData] = this.runClientReceiveMiddlewares(message, data);
+    const [dropRequest, newData] = this.runClientReceiveMiddlewares(message, data, serializedPacket);
     if (dropRequest) return;
 
     callback(newData);
