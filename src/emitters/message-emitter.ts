@@ -1,5 +1,5 @@
 import { Modding } from "@flamework/core";
-import { Players } from "@rbxts/services";
+import { Players, RunService } from "@rbxts/services";
 import { Trash } from "@rbxts/trash";
 import Destroyable from "@rbxts/destroyable";
 import Object from "@rbxts/object-utils";
@@ -30,6 +30,57 @@ setLuneContext ??= () => { };
 setLuneContext("both");
 const guardFailed = (message: BaseMessage, data: unknown) =>
   `[tether::warning]: Type validation guard failed for message '${message}' - check your sent data\nSent data: ${repr(data)}`;
+
+const MAX_SERVER_PACKETS_PER_FIRE = 32;
+const MAX_RECEIVE_BLOBS_PER_PACKET = 64;
+
+function rejectMalformedEnvelope<MessageData>(
+  emitter: MessageEmitter<MessageData>,
+  message?: BaseMessage,
+  player?: Player
+): void {
+  if (RunService.IsStudio())
+    warn("[tether::warning] Rejected malformed message envelope");
+
+  emitter.middleware.notifyRequestDropped(message, "Malformed message envelope", player);
+}
+
+function isCanonicalSerializedPacket(packet: unknown): packet is SerializedPacket {
+  if (!typeIs(packet, "table"))
+    return false;
+
+  for (const [key] of pairs(packet)) {
+    if (key !== "messageBuf" && key !== "buf" && key !== "blobs")
+      return false;
+  }
+
+  const candidate = packet as Partial<SerializedPacket>;
+  if (!typeIs(candidate.messageBuf, "buffer") || buffer.len(candidate.messageBuf) !== 1)
+    return false;
+
+  if (candidate.buf !== undefined && !typeIs(candidate.buf, "buffer"))
+    return false;
+
+  if (candidate.blobs !== undefined) {
+    if (!typeIs(candidate.blobs, "table"))
+      return false;
+
+    let blobCount = 0;
+    for (const [key] of pairs(candidate.blobs)) {
+      blobCount++;
+      if (blobCount > MAX_RECEIVE_BLOBS_PER_PACKET)
+        return false;
+
+      if (!typeIs(key, "number") || key < 1 || key % 1 !== 0)
+        return false;
+    }
+
+    if (blobCount !== candidate.blobs.size())
+      return false;
+  }
+
+  return true;
+}
 
 const defaultMesssageEmitterOptions: MessageEmitterOptions<unknown> = {
   batchRemotes: true,
@@ -185,17 +236,70 @@ export class MessageEmitter<MessageData> extends Destroyable {
   }
 
   /** @hidden */
-  public onRemoteFire(isServer: boolean, serializedPackets: SerializedPacket[], player?: Player): void {
-    for (const packet of serializedPackets) {
-      if (buffer.len(packet.messageBuf) > 1)
-        return warn(Warning.MessageBufferTooLong); // TODO: disable in production (so an exploiter wont know why the message was dropped)
+  public onRemoteFire(isServer: boolean, serializedPackets: unknown, player?: Player): void {
+    if (!typeIs(serializedPackets, "table")) {
+      rejectMalformedEnvelope(this, undefined, player);
+      return;
+    }
+
+    if (isServer) {
+      let packetCount = 0;
+      for (const _ of pairs(serializedPackets)) {
+        packetCount++;
+        if (packetCount > MAX_SERVER_PACKETS_PER_FIRE) {
+          rejectMalformedEnvelope(this, undefined, player);
+          return;
+        }
+      }
+    }
+
+    for (const packet of serializedPackets as unknown[]) {
+      if (!isCanonicalSerializedPacket(packet)) {
+        rejectMalformedEnvelope(this, undefined, player);
+        continue;
+      }
 
       const message = readMessage(packet) as never;
+      if (!this.guards.has(message)) {
+        rejectMalformedEnvelope(this, message, player);
+        continue;
+      }
+
+      const callbacksMap = isServer ? this.serverCallbacks : this.clientCallbacks;
+      const functionsMap = isServer ? this.serverFunctions : this.clientFunctions;
+      const callbacks = callbacksMap.get(message);
+      const functions = functionsMap.get(message);
+      const hasCallbacks = callbacks !== undefined && !callbacks.isEmpty();
+      const hasFunctions = functions !== undefined && !functions.isEmpty();
+
+      if (!hasCallbacks && !hasFunctions) {
+        if (isServer)
+          rejectMalformedEnvelope(this, message, player);
+        continue;
+      }
+
       if (isServer && this.runServerReceivePreflightMiddlewares(message, player!, packet))
         continue;
 
-      this.executeEventCallbacks(isServer, message, packet, player);
-      this.executeFunctions(isServer, message, packet);
+      if (hasCallbacks) {
+        const [deserializeSuccess, data] = pcall(() => this.serdes.deserializePacket(message, packet));
+        if (!deserializeSuccess) {
+          rejectMalformedEnvelope(this, message, player);
+          continue;
+        }
+
+        this.executeEventCallbacks(isServer, message, data, packet, player);
+      }
+
+      if (hasFunctions) {
+        const [deserializeSuccess, data] = pcall(() => this.serdes.deserializePacket(message, packet));
+        if (!deserializeSuccess) {
+          rejectMalformedEnvelope(this, message, player);
+          continue;
+        }
+
+        this.executeFunctions(isServer, message, data, packet);
+      }
     }
   }
 
@@ -294,35 +398,45 @@ export class MessageEmitter<MessageData> extends Destroyable {
     const guard = this.guards.get(message)!;
     const guardPassed = guard(data);
     if (!guardPassed) {
-      warn(guardFailed(message, data));
+      if (RunService.IsStudio())
+        warn(guardFailed(message, data));
       this.middleware.notifyRequestDropped(message, requestDropReason, source);
     }
 
     return guardPassed
   }
 
-  private executeFunctions(isServer: boolean, message: keyof MessageData & BaseMessage, serializedPacket: SerializedPacket): void {
+  private executeFunctions(
+    isServer: boolean,
+    message: keyof MessageData & BaseMessage,
+    data: unknown,
+    serializedPacket: SerializedPacket
+  ): void {
     const functionsMap = isServer ? this.serverFunctions : this.clientFunctions;
     const functions = functionsMap.get(message);
     if (functions === undefined) return;
 
-    const data = this.serdes.deserializePacket(message, serializedPacket);
     for (const callback of functions)
-      this.executeClientCallback(callback, message, data, serializedPacket); // not strictly client the type just fits
+      this.executeClientCallback(callback, message, data as never, serializedPacket); // not strictly client the type just fits
   }
 
-  private executeEventCallbacks(isServer: boolean, message: keyof MessageData & BaseMessage, serializedPacket: SerializedPacket, player?: Player): void {
+  private executeEventCallbacks(
+    isServer: boolean,
+    message: keyof MessageData & BaseMessage,
+    data: unknown,
+    serializedPacket: SerializedPacket,
+    player?: Player
+  ): void {
     const callbacksMap = isServer ? this.serverCallbacks : this.clientCallbacks;
     const callbacks: Set<MessageCallback> | undefined = callbacksMap.get(message);
     if (callbacks === undefined) return;
 
-    const data = this.serdes.deserializePacket(message, serializedPacket);
     for (const callback of callbacks) {
       if (isServer) {
         assert(player !== undefined);
-        this.executeServerCallback(callback, player, message, data, serializedPacket);
+        this.executeServerCallback(callback, player, message, data as never, serializedPacket);
       } else {
-        this.executeClientCallback(callback as ClientMessageCallback, message, data, serializedPacket);
+        this.executeClientCallback(callback as ClientMessageCallback, message, data as never, serializedPacket);
       }
     }
   }
