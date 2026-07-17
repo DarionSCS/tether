@@ -1,10 +1,11 @@
 {
   "name": "@rbxts/tether",
-  "version": "1.4.21",
+  "version": "1.4.21-darionscs",
   "main": "out/init.luau",
   "scripts": {
     "setup-rokit": "rokit trust lune-org/lune && rokit trust rojo-rbx/rojo && rokit install",
     "build": "npm run setup-rokit && rbxtsc ",
+    "prepare": "rbxtsc",
     "prepublishOnly": "npm test && rbxtsc",
     "test": "rbxtsc && npm run build -- -p tests && rojo build tests -o tests/test-environment.rbxl && lune run tests tests/test-environment.rbxl"
   },
@@ -17,7 +18,7 @@
     "middleware"
   ],
   "repository": {
-    "url": "git+https://github.com/R-unic/tether.git"
+    "url": "git+https://github.com/DarionSCS/tether.git"
   },
   "author": "runicly",
   "license": "ISC",
