@@ -58,7 +58,7 @@ class ReceiveHardeningTest {
     const player = getPlayer();
     const expected = 456;
     const validPacket = hardeningMessaging.serdes.serializePacket(HardeningMessage.Incoming, expected);
-    const malformedPacket = { messageBuf: buffer.create(2) };
+    const malformedPacket = { messageBuf: buffer.create(3) };
     let received: number | undefined;
     let malformedDrops = 0;
 

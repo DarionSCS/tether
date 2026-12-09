@@ -40,6 +40,8 @@ export interface MessageData {
 }
 ```
 
+Message ids are integers from 0 to 65535. Ids 0–255 take 1 byte on the wire and ids 256–65535 take 2 bytes, so give low ids to messages sent many times a second.
+
 > [!CAUTION]
 > Every single message kind must implement an interface for it's data (in the example that would be the object types in `MessageData`). Message serialization (as well as your message itself) will not work if you don't do this.
 

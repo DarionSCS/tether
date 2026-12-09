@@ -17,6 +17,9 @@ export const enum TestMessage {
   // Test message with high key value near u8 limit
   HighKey = 250,
   HighKeyResponse = 251,
+  // Test messages above the u8 limit, sent with a 2-byte message buffer
+  WideKey = 1000,
+  MaxKey = 65535,
 }
 
 export interface TestMessageData {
@@ -32,4 +35,6 @@ export interface TestMessageData {
   [TestMessage.ServerResponseUnreliable]: i16;
   [TestMessage.HighKey]: i16;
   [TestMessage.HighKeyResponse]: i16;
+  [TestMessage.WideKey]: i16;
+  [TestMessage.MaxKey]: i16;
 }

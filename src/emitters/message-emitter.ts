@@ -21,7 +21,7 @@ import { ClientEmitter } from "./client-emitter";
 import { Warning } from "../logging";
 import { Relayer } from "../relayer";
 import { Serdes } from "../serdes";
-import { readMessage } from "../utility";
+import { isCanonicalMessageBuffer, readMessage } from "../utility";
 import { SerializerMetadata } from "@rbxts/serio";
 
 declare let setLuneContext: (ctx: "server" | "client" | "both") => void;
@@ -55,7 +55,7 @@ function isCanonicalSerializedPacket(packet: unknown): packet is SerializedPacke
   }
 
   const candidate = packet as Partial<SerializedPacket>;
-  if (!typeIs(candidate.messageBuf, "buffer") || buffer.len(candidate.messageBuf) !== 1)
+  if (!typeIs(candidate.messageBuf, "buffer") || !isCanonicalMessageBuffer(candidate.messageBuf))
     return false;
 
   if (candidate.buf !== undefined && !typeIs(candidate.buf, "buffer"))
